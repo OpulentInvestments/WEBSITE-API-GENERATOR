@@ -14,9 +14,57 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from .devtools import DevTools, DevToolsError
+from .noise_filter import is_static_type, is_static_extension, is_tracking_domain, has_tracking_params, is_bot_request
 
 _PROTOCOLS = {"h2": "HTTP/2", "h3": "HTTP/3", "http/1.0": "HTTP/1.0", "http/1.1": "HTTP/1.1"}
 _BUFFERS = {"maxTotalBufferSize": 200_000_000, "maxResourceBufferSize": 50_000_000, "maxPostDataSize": 10_000_000}
+
+
+def _is_noise(exchange: Exchange) -> bool:
+    """Determine if an exchange should be filtered out as noise.
+
+    This includes:
+    - Static assets (images, CSS, fonts, etc.)
+    - Analytics and tracking requests
+    - Known bot/crawler traffic
+    - Requests to tracking domains
+    """
+    request = exchange.request
+    response = exchange.response or {}
+
+    # Check URL for static assets and tracking
+    url = str(request.get("url") or "")
+    if url:
+        if is_static_extension(url):
+            return True
+        if is_tracking_domain(url):
+            return True
+        if has_tracking_params(url):
+            return True
+
+    # Check MIME type for static content
+    mime_type = response.get("mimeType") if isinstance(response, dict) else None
+    if is_static_type(mime_type):
+        return True
+
+    # Check for bot requests (often internal tooling or crawlers)
+    sent_headers = exchange.sent or []
+    if is_bot_request(sent_headers):
+        return True
+
+    # Check request kind/type for static content
+    kind = getattr(exchange, 'kind', 'Other')
+    if kind and kind.lower() in ('image', 'media', 'stylesheet', 'font', 'documentsubframe'):
+        # Note: 'Document' type is the main page load, not noise
+        if kind.lower() not in ('document',):
+            return True
+
+    # Check response status - redirects and not-modified are kept for API discovery
+    status = response.get("status") if isinstance(response, dict) else None
+    if status in (304, 204, 301, 302, 303, 307, 308):
+        return False
+
+    return False
 
 
 @dataclass
@@ -290,13 +338,44 @@ class Recorder:
         while self._bodies and (left := until - time.monotonic()) > 0:  # one can end meanwhile, and its body be read
             await asyncio.wait(set(self._bodies), timeout=left)
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path, filter_noise: bool = True) -> None:
+        """Save the HAR file, optionally filtering out noise entries.
+
+        Args:
+            path: Where to save the HAR file
+            filter_noise: If True, filter out static assets, analytics, and tracking requests.
+                         This reduces the size of the HAR and improves AI analysis speed/cost.
+                         Default is True.
+        """
         pages = [
             {"id": page, "startedDateTime": known["since"].isoformat(), "title": known["url"], "pageTimings": {}}
             for page, known in self.pages.items()
         ]
         self._join_headers()
-        entries = [_entry(exchange) for exchange in sorted(self.exchanges, key=lambda e: e.wall)]
+
+        # Filter noise entries if enabled
+        if filter_noise:
+            original_count = len(self.exchanges)
+            filtered_exchanges = [e for e in self.exchanges if not _is_noise(e)]
+            filtered_count = original_count - len(filtered_exchanges)
+
+            # Update pages to only include pages with API traffic
+            if filtered_count > 0:
+                pages_with_traffic = set(e.page for e in filtered_exchanges if e.page)
+                pages = [p for p in pages if p["id"] in pages_with_traffic]
+
+                # Log the filtering summary
+                import logging
+                logger = logging.getLogger(__name__)
+                logger.info(
+                    f"HAR noise filtering: removed {filtered_count} of {original_count} "
+                    f"entries ({filtered_count * 100 // original_count}% noise)"
+                )
+
+            entries = [_entry(exchange) for exchange in sorted(filtered_exchanges, key=lambda e: e.wall)]
+        else:
+            entries = [_entry(exchange) for exchange in sorted(self.exchanges, key=lambda e: e.wall)]
+
         log = {"version": "1.2", "creator": {"name": "reverse-api-engineer", "version": "1"}, "pages": pages, "entries": entries}
         payload = json.dumps({"log": log}, ensure_ascii=False, indent=2)
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)

@@ -17,6 +17,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from ..paths import get_har_dir
+from ..runs.context import config_manager
 from ..runs.naming import get_timestamp
 from .address import normalize_url
 from .chrome import user_chrome_socket
@@ -94,18 +95,19 @@ class ManualBrowser:
 
     def _record(self, start_url: str | None) -> bool:
         """Whether the browsing ended by stop()."""
+        filter_noise = config_manager.get("filter_har_noise", True)
         if self.own_chrome:
             print("Chrome may ask to allow remote debugging: click Allow. Only the new window is recorded")
             socket = user_chrome_socket()
             here = urlsplit(socket).hostname in ("127.0.0.1", "localhost", "::1")  # else the prompt stays on this machine
             recording = WindowRecording(socket, own_chrome=True, prompt=self.prompt if here else "")
-            return asyncio.run(recording.record(start_url, self.har_path, self._stop, accept_within=ACCEPT_WITHIN))
+            return asyncio.run(recording.record(start_url, self.har_path, self._stop, accept_within=ACCEPT_WITHIN, filter_noise=filter_noise))
         if program := chrome_program():
             with OwnChrome(program, stop=self._stop) as address:
-                return asyncio.run(WindowRecording(address, own_chrome=False, prompt=self.prompt).record(start_url, self.har_path, self._stop))
+                return asyncio.run(WindowRecording(address, own_chrome=False, prompt=self.prompt).record(start_url, self.har_path, self._stop, filter_noise=filter_noise))
         from .chromium import record
 
-        return record(start_url, self.har_path, self._stop)
+        return record(start_url, self.har_path, self._stop, filter_noise=filter_noise)
 
     def _save_metadata(self) -> None:
         metadata = {
