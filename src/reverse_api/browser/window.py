@@ -44,9 +44,17 @@ class WindowRecording:
         """The sessions of the tabs whose traffic Chrome reports."""
         self._started = False
 
-    async def record(self, start_url: str | None, har: Path, stop: threading.Event, *, accept_within: float = 15.0) -> bool:
+    async def record(self, start_url: str | None, har: Path, stop: threading.Event, *, accept_within: float = 15.0, filter_noise: bool = True) -> bool:
         """Until the window is closed, or ``stop`` is set, which it tells by its result. Writes the HAR either way,
-        unless the browser went before it recorded anything. Without a ``start_url``, a page asks where to go."""
+        unless the browser went before it recorded anything. Without a ``start_url``, a page asks where to go.
+
+        Args:
+            start_url: URL to navigate to initially
+            har: Path where the HAR file should be saved
+            stop: Event to signal recording should stop
+            accept_within: Seconds to wait for Chrome to accept the connection
+            filter_noise: If True, filter out static assets, analytics, and tracking requests
+        """
         stopped = False
         starting = asyncio.create_task(self._start(start_url, accept_within))
         try:
@@ -63,7 +71,7 @@ class WindowRecording:
         finally:
             await self._end(starting)
             if self.recorder.exchanges or stopped:
-                self.recorder.save(har)
+                self.recorder.save(har, filter_noise=filter_noise)
         if missing := self.recorder.unread():
             warn(f"{missing} answer{'s' if missing > 1 else ''} could not be read, only that {'they' if missing > 1 else 'it'} came")
         if self.chrome.failure:
