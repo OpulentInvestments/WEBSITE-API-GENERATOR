@@ -269,6 +269,8 @@ class CodexEngineer(BaseEngineer):
             return None
 
         last_result: dict[str, Any] | None = None
+        kept: dict[str, Any] | None = None  # the client a follow-up that raised leaves
+        failure: Exception | None = None  # what a turn raised: closing Codex can raise too, and would hide it
         try:
             async with open_codex(self.codex_home, self._masking_vault) as codex:
                 if (await codex.account()).account is None:
@@ -279,7 +281,14 @@ class CodexEngineer(BaseEngineer):
                     return {}
                 thread = await self._open_thread(codex, system_prompt)
                 while message:
-                    result = await self._turn(thread, message)
+                    try:
+                        result = await self._turn(thread, message)
+                    except commands.CannotMask as exc:  # a run stopped to protect credentials fails
+                        failure = exc
+                        raise
+                    except Exception as exc:  # the run ends with the client the turn before finished
+                        failure, kept = exc, last_result
+                        raise
                     if result is not None:
                         last_result = result
                     elif last_result is None:
@@ -294,8 +303,9 @@ class CodexEngineer(BaseEngineer):
             raise
         except Exception as exc:  # the runtime failing to start, a closed transport, an RPC error
             logger.debug("Codex run failed", exc_info=True)
-            self._fail(str(exc) or type(exc).__name__)
-            return None
+            cause = failure or exc
+            self._fail(str(cause) or type(cause).__name__)
+            return kept
 
     @property
     def _masking_vault(self) -> Path | None:
